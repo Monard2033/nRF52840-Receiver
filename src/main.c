@@ -33,6 +33,22 @@ LOG_MODULE_REGISTER(receiver, LOG_LEVEL_INF);
 #define LINK_CONTROL_SESSION_RESET 0x03U
 #define LINK_ACK_MAGIC         0x5AU
 #define LINK_ACK_TYPE_LOCK_STATE 0x01U
+/* Host power state for the RP2040: data[0] = HOST_STATE_OFF tells the
+ * keyboard that the PC is gone, so it stops PIO-USB and enters DORMANT. */
+#define LINK_ACK_TYPE_HOST_STATE 0x03U
+#define HOST_STATE_OFF           0x01U
+#define HOST_STATE_ON            0x02U
+/* Sent by a sleeping Transmitter (keyboard DORMANT) about once a second:
+ * a HOST_ON reply makes it pulse MISO and wake the RP2040. */
+#define LINK_CONTROL_HOST_QUERY  0x05U
+/* Continuous USB suspend this long is treated as "PC off/asleep". This
+ * Receiver does not declare remote wakeup, so Windows never selectively
+ * suspends it while the PC is running; a restart only suspends briefly.
+ * Matches the RP2040's 20 s HOST_LINK_LOST_MS. A false positive is cheap:
+ * the sleeping Transmitter wakes the keyboard on the next HOST_ON. */
+#ifndef HOST_OFF_SUSPEND_MS
+#define HOST_OFF_SUSPEND_MS      20000U
+#endif
 #define LINK_RF_CHANNEL        90U
 #define HID_QUEUE_DEPTH        256U
 #define HID_REPORT_ID_KEYBOARD 0x01U
@@ -261,6 +277,9 @@ static const uint8_t hid_report_descriptor[] = {
 static const struct device *hid_device;
 static atomic_t usb_configured;
 static atomic_t usb_suspended;
+static atomic_t usb_suspend_since_ms;
+static atomic_t host_off_asserted;
+static atomic_t host_off_ack_armed;
 static atomic_t last_rx_uptime_ms;
 
 static struct esb_payload esb_rx_payload;
@@ -816,9 +835,38 @@ static void receiver_reset_input_session(void)
 	}
 }
 
+static bool usb_hid_ready(void);
+
+/* Arm HOST_ON for the next query of the same burst. ESB PRX can only attach
+ * payloads that were already queued, so the Transmitter sends 2-3 queries
+ * back to back and the second one collects this reply. */
+static void receiver_answer_host_query(void)
+{
+	if (!usb_hid_ready() || atomic_get(&host_off_asserted) != 0) {
+		return;
+	}
+
+	struct link_ack_frame const ack = {
+		.magic = LINK_ACK_MAGIC,
+		.version = LINK_VERSION,
+		.type = LINK_ACK_TYPE_HOST_STATE,
+		.data = { HOST_STATE_ON },
+	};
+	struct esb_payload payload = { 0 };
+
+	payload.length = sizeof(ack);
+	payload.pipe = 0;
+	payload.noack = false;
+	memcpy(payload.data, &ack, sizeof(ack));
+	(void)esb_write_payload(&payload);
+}
+
 static void receiver_esb_event_handler(const struct esb_evt *event)
 {
 	if (event->evt_id == ESB_EVENT_TX_SUCCESS) {
+		/* An ACK payload left the FIFO. While the host is off, the main
+		 * loop re-arms HOST_OFF so every later poll carries it again. */
+		atomic_set(&host_off_ack_armed, 0);
 		(void)receiver_queue_dfu_ack();
 		return;
 	}
@@ -871,6 +919,10 @@ static void receiver_esb_event_handler(const struct esb_evt *event)
 		if (packet.type == LINK_TYPE_CONTROL) {
 			if (packet.data[0] == LINK_CONTROL_SESSION_RESET) {
 				receiver_reset_input_session();
+				continue;
+			}
+			if (packet.data[0] == LINK_CONTROL_HOST_QUERY) {
+				receiver_answer_host_query();
 				continue;
 			}
 			if (packet.data[0] != LINK_CONTROL_POLL_ACK) {
@@ -1231,6 +1283,10 @@ static void usb_status_callback(enum usb_dc_status_code status,
 		atomic_set(&usb_suspended, 0);
 		break;
 	case USB_DC_SUSPEND:
+		if (atomic_get(&usb_suspended) == 0) {
+			atomic_set(&usb_suspend_since_ms,
+				   (atomic_val_t)k_uptime_get_32());
+		}
 		atomic_set(&usb_suspended, 1);
 		/* Release a sender if the host suspends with an IN pending. */
 		k_sem_reset(&hid_in_idle);
@@ -1431,6 +1487,66 @@ K_THREAD_DEFINE(status_thread_id, 1024, status_thread,
 		NULL, NULL, NULL, 7, 0, 0);
 #endif
 
+static void receiver_write_host_off_ack(void)
+{
+	struct link_ack_frame const ack = {
+		.magic = LINK_ACK_MAGIC,
+		.version = LINK_VERSION,
+		.type = LINK_ACK_TYPE_HOST_STATE,
+		.data = { HOST_STATE_OFF },
+	};
+	struct esb_payload payload = { 0 };
+
+	payload.length = sizeof(ack);
+	payload.pipe = 0;
+	payload.noack = false;
+	memcpy(payload.data, &ack, sizeof(ack));
+	if (esb_write_payload(&payload) == 0) {
+		atomic_set(&host_off_ack_armed, 1);
+	}
+}
+
+/*
+ * PC-off detection. While the bus has been suspended for HOST_OFF_SUSPEND_MS,
+ * keep exactly one HOST_OFF ACK payload armed; each RP2040 poll pops it and
+ * the next one is re-armed after ESB_EVENT_TX_SUCCESS. When the host returns
+ * (resume/reset), any stale HOST_OFF still in the FIFO is flushed so the
+ * keyboard is never told to sleep after the PC is back.
+ */
+static void host_power_task(void)
+{
+	if (atomic_get(&radio_ready) == 0) {
+		return;
+	}
+
+	bool const suspended = atomic_get(&usb_suspended) != 0;
+	uint32_t const since = (uint32_t)atomic_get(&usb_suspend_since_ms);
+	bool const host_off = suspended &&
+		(uint32_t)(k_uptime_get_32() - since) >= HOST_OFF_SUSPEND_MS;
+
+	if (host_off) {
+		if (atomic_set(&host_off_asserted, 1) == 0) {
+			LOG_INF("USB suspended for %u ms: signalling HOST_OFF",
+				HOST_OFF_SUSPEND_MS);
+		}
+		if (atomic_get(&host_off_ack_armed) == 0) {
+			receiver_write_host_off_ack();
+		}
+		return;
+	}
+
+	if (atomic_cas(&host_off_asserted, 1, 0)) {
+		/* esb_flush_tx() requires the IDLE state in PRX mode. */
+		(void)esb_stop_rx();
+		(void)esb_flush_tx();
+		atomic_set(&host_off_ack_armed, 0);
+		(void)esb_start_rx();
+		/* Re-announce the lock state flushed with the stale payloads. */
+		atomic_set(&led_ack_pending, 1);
+		LOG_INF("Host back: HOST_OFF withdrawn");
+	}
+}
+
 int main(void)
 {
 	struct link_input_packet hid_pending = { 0 };
@@ -1463,6 +1579,7 @@ int main(void)
 
 	for (;;) {
 		struct link_input_packet queued;
+		host_power_task();
 		receiver_ack_task();
 		battery_eta_task();
 
