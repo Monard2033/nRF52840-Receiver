@@ -563,10 +563,28 @@ static void batt_eta_update(uint32_t now_ms, uint16_t millivolts)
 		}
 	}
 
-	k_spinlock_key_t key = k_spin_lock(&battery_cache_lock);
-	battery_eta_minutes = minutes;
-	battery_eta_valid = valid;
-	k_spin_unlock(&battery_cache_lock, key);
+	if (valid) {
+		k_spinlock_key_t key = k_spin_lock(&battery_cache_lock);
+		battery_eta_minutes = minutes;
+		battery_eta_valid = true;
+		k_spin_unlock(&battery_cache_lock, key);
+	} else if (battery_eta_valid && batt_eta_rate_count > 0) {
+		int32_t const smoothed = batt_eta_median_rate();
+		if (smoothed > 0) {
+			int32_t const remaining_mv =
+				(int32_t)batt_eta_median_filter_value() -
+				(int32_t)BATT_ETA_MIN_MV;
+			if (remaining_mv > 0) {
+				int64_t const mins =
+					((int64_t)remaining_mv * 100LL) /
+					(int64_t)smoothed;
+				k_spinlock_key_t key = k_spin_lock(&battery_cache_lock);
+				battery_eta_minutes = (uint16_t)MIN(mins,
+								(int64_t)BATTERY_ETA_UNKNOWN - 1);
+				k_spin_unlock(&battery_cache_lock, key);
+			}
+		}
+	}
 }
 
 K_MSGQ_DEFINE(dfu_ack_queue, sizeof(struct link_ack_frame), 64, 4);
